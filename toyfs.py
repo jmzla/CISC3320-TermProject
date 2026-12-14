@@ -252,3 +252,111 @@ class ToyFS:
             except FSError:
                 self.disk[:] = backup
                 raise
+    def get_blocks(self, inode):
+        blocks = []
+
+        for block in inode["direct"]:
+            if block != 0:
+                blocks.append(block)
+
+        if inode["indirect"] != 0:
+            start = inode["indirect"] * BLOCK_SIZE
+
+            for i in range(64):
+                block = struct.unpack_from(
+                    "<I", self.disk, start + i * 4
+                )[0]
+
+                if block != 0:
+                    blocks.append(block)
+
+        return blocks
+    def release_blocks(self, inode):
+        for block in self.get_blocks(inode):
+            self.free_block(block)
+
+        if inode["indirect"] != 0:
+            self.free_block(inode["indirect"])
+
+        inode["direct"] = [0] * DIRECT_COUNT
+        inode["indirect"] = 0
+        inode["size"] = 0
+
+    def write(self, path, data):
+        with self.lock:
+            backup = self.disk[:]
+
+            try:
+                if len(data) > MAX_FILE_SIZE:
+                    raise FSError("File too large")
+
+                parent, name = self.resolve_parent(path)
+                entry = self.find_entry(parent, name)
+
+                if entry is None:
+                    number = self.alloc_inode()
+                    inode = self.new_inode(1)
+                else:
+                    number = entry[1]
+                    inode = self.read_inode(number)
+
+                    if inode["type"] != 1:
+                        raise FSError("Not a file")
+
+                    self.release_blocks(inode)
+
+                count = (len(data) + BLOCK_SIZE - 1) // BLOCK_SIZE
+                blocks = []
+
+                for i in range(count):
+                    block = self.alloc_block()
+                    blocks.append(block)
+
+                    start = block * BLOCK_SIZE
+                    chunk = data[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE]
+
+                    self.disk[start:start + len(chunk)] = chunk
+                
+                for i in range(min(count, DIRECT_COUNT)):
+                    inode["direct"][i] = blocks[i]
+
+                
+                if count > DIRECT_COUNT:
+                    indirect = self.alloc_block()
+                    inode["indirect"] = indirect
+
+                    for i in range(DIRECT_COUNT, count):
+                        offset = indirect * BLOCK_SIZE
+                        offset += (i - DIRECT_COUNT) * 4
+
+                        struct.pack_into(
+                            "<I", self.disk, offset, blocks[i]
+                        )
+
+                inode["size"] = len(data)
+                self.write_inode(number, inode)
+
+                if entry is None:
+                    self.add_entry(parent, name, number)
+
+            except FSError:
+                self.disk[:] = backup
+                raise
+
+    def read(self, path):
+        with self.lock:
+            number = self.resolve(path)
+            inode = self.read_inode(number)
+
+            if inode["type"] != 1:
+                raise FSError("Not a file")
+
+            data = bytearray()
+
+            for block in self.get_blocks(inode):
+                start = block * BLOCK_SIZE
+                data.extend(
+                    self.disk[start:start + BLOCK_SIZE]
+                )
+
+            return bytes(data[:inode["size"]])
