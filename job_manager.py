@@ -10,18 +10,14 @@ class Job:
         self.job_id = job_id
         self.args = args
         self.command = " ".join(args)
-
         self.pid = None
         self.process = None
         self.status = "Queued"
-
         self.arrival_time = time.monotonic()
         self.start_time = None
         self.end_time = None
-
         self.output = ""
         self.returncode = None
-
         self.done = threading.Event()
 
     def waiting_time(self):
@@ -36,10 +32,16 @@ class Job:
 
         return self.end_time - self.arrival_time
 class JobManager:
-    def __init__(self):
+    def __init__(self, memory=None, storage=None):
         self.jobs = {}
         self.next_job_id = 1
         self.lock = threading.Lock()
+
+        self.memory = memory
+        self.storage = storage
+
+        if self.storage is not None:
+            self.next_job_id = self.storage.next_job_id()
 
     def create_job(self, args):
         with self.lock:
@@ -64,10 +66,25 @@ class JobManager:
                     job.command
                 )
     def run_job(self, job):
-        with self.lock:
-            job.start_time = time.monotonic()
+        allocated = False
 
-            try:
+        with self.lock:
+            if job.status != "Queued":
+                return
+
+            job.start_time = time.monotonic()
+            job.status = "Starting"
+
+        try:
+            if self.memory is not None:
+                result = self.memory.allocate(job)
+
+                if result.startswith("Error"):
+                    raise RuntimeError(result)
+
+                allocated = True
+
+            with self.lock:
                 job.process = subprocess.Popen(
                     job.args,
                     stdout=subprocess.PIPE,
@@ -81,29 +98,37 @@ class JobManager:
                 job.pid = job.process.pid
                 job.status = "Running"
 
-            except OSError as error:
-                job.output = str(error)
-                job.status = "Failed"
-                job.returncode = 1
+            output, unused = job.process.communicate()
+
+            with self.lock:
+                job.output = output
+                job.returncode = job.process.returncode
                 job.end_time = time.monotonic()
-                job.done.set()
-                return
 
-        output, unused = job.process.communicate()
+                if job.returncode == 0:
+                    job.status = "Done"
+                elif job.returncode < 0:
+                    job.status = "Terminated"
+                else:
+                    job.status = "Failed"
 
-        with self.lock:
-            job.output = output
-            job.returncode = job.process.returncode
-            job.end_time = time.monotonic()
-
-            if job.returncode == 0:
-                job.status = "Done"
-            elif job.returncode < 0:
-                job.status = "Terminated"
-            else:
+        except (OSError, RuntimeError) as error:
+            with self.lock:
+                job.output = str(error)
+                job.returncode = 1
                 job.status = "Failed"
+                job.end_time = time.monotonic()
 
-            job.done.set()
+        finally:
+            try:
+                if allocated:
+                    self.memory.release(job)
+
+                if self.storage is not None:
+                    self.storage.save_job(job)
+
+            finally:
+                job.done.set()
     def start_background(self, job):
         worker = threading.Thread(
             target=self.run_job,
