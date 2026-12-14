@@ -25,9 +25,14 @@ class FSError(Exception):
 
 
 class ToyFS:
-    def __init__(self):
+    def __init__(self, image_path=None):
         self.disk = bytearray(DISK_SIZE)
         self.lock = threading.Lock()
+
+        if image_path is not None and os.path.exists(image_path):
+            self.load(image_path)
+        else:
+            self.mkfs()
 
     def get_bit(self, bitmap, index):
         offset = bitmap * BLOCK_SIZE + index // 8
@@ -444,3 +449,76 @@ class ToyFS:
                 "files": files,
                 "directories": directories
             }
+    def save(self, image_path):
+        with self.lock:
+            with open(image_path, "wb") as file:
+                file.write(self.disk)
+
+    def load(self, image_path):
+        with self.lock:
+            with open(image_path, "rb") as file:
+                data = file.read()
+
+            if len(data) != DISK_SIZE:
+                raise FSError("Invalid disk image size")
+
+            header = struct.unpack_from("<7I", data, 0)
+
+            expected = (
+                BLOCK_SIZE, TOTAL_BLOCKS, NUM_INODES,
+                INODE_BITMAP, DATA_BITMAP,
+                INODE_START, DATA_START
+            )
+
+            if header != expected:
+                raise FSError("Invalid disk image")
+
+            self.disk = bytearray(data)
+    def check_consistency(self):
+        with self.lock:
+            used_blocks = set(range(DATA_START))
+            used_inodes = set()
+            pending = [0]
+
+            while pending:
+                number = pending.pop()
+
+                if number in used_inodes:
+                    raise FSError("Duplicate inode")
+
+                if self.get_bit(INODE_BITMAP, number) == 0:
+                    raise FSError("Missing inode")
+
+                used_inodes.add(number)
+                inode = self.read_inode(number)
+
+                blocks = self.get_blocks(inode)
+
+                if inode["indirect"] != 0:
+                    blocks.append(inode["indirect"])
+
+                for block in blocks:
+                    if block < DATA_START or block >= TOTAL_BLOCKS:
+                        raise FSError("Invalid block")
+
+                    if block in used_blocks:
+                        raise FSError("Duplicate block")
+
+                    used_blocks.add(block)
+
+                if inode["type"] == 2:
+                    for name, child, offset in self.read_entries(number):
+                        pending.append(child)
+
+                elif inode["type"] != 1:
+                    raise FSError("Invalid inode type")
+
+            for i in range(NUM_INODES):
+                if self.get_bit(INODE_BITMAP, i) != int(i in used_inodes):
+                    raise FSError("Inode bitmap mismatch")
+
+            for i in range(TOTAL_BLOCKS):
+                if self.get_bit(DATA_BITMAP, i) != int(i in used_blocks):
+                    raise FSError("Block bitmap mismatch")
+
+            return True
