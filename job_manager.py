@@ -1,0 +1,114 @@
+import os
+import signal
+import subprocess
+import threading
+import time
+
+
+class Job:
+    def __init__(self, job_id, args):
+        self.job_id = job_id
+        self.args = args
+        self.command = " ".join(args)
+
+        self.pid = None
+        self.process = None
+        self.status = "Queued"
+
+        self.arrival_time = time.monotonic()
+        self.start_time = None
+        self.end_time = None
+
+        self.output = ""
+        self.returncode = None
+
+        self.done = threading.Event()
+
+    def waiting_time(self):
+        if self.start_time is None:
+            return 0
+
+        return self.start_time - self.arrival_time
+
+    def turnaround_time(self):
+        if self.end_time is None:
+            return 0
+
+        return self.end_time - self.arrival_time
+class JobManager:
+    def __init__(self):
+        self.jobs = {}
+        self.next_job_id = 1
+        self.lock = threading.Lock()
+
+    def create_job(self, args):
+        with self.lock:
+            job = Job(self.next_job_id, args)
+
+            self.jobs[job.job_id] = job
+            self.next_job_id += 1
+
+            return job
+
+    def get_job(self, job_id):
+        with self.lock:
+            return self.jobs.get(job_id)
+
+    def show_jobs(self):
+        with self.lock:
+            for job_id, job in self.jobs.items():
+                print(
+                    f"[{job_id}]",
+                    job.pid,
+                    job.status,
+                    job.command
+                )
+    def run_job(self, job):
+        with self.lock:
+            job.start_time = time.monotonic()
+
+            try:
+                job.process = subprocess.Popen(
+                    job.args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    text=True,
+                    errors="replace"
+                )
+
+                job.pid = job.process.pid
+                job.status = "Running"
+
+            except OSError as error:
+                job.output = str(error)
+                job.status = "Failed"
+                job.returncode = 1
+                job.end_time = time.monotonic()
+                job.done.set()
+                return
+
+        output, unused = job.process.communicate()
+
+        with self.lock:
+            job.output = output
+            job.returncode = job.process.returncode
+            job.end_time = time.monotonic()
+
+            if job.returncode == 0:
+                job.status = "Done"
+            elif job.returncode < 0:
+                job.status = "Terminated"
+            else:
+                job.status = "Failed"
+
+            job.done.set()
+    def start_background(self, job):
+        worker = threading.Thread(
+            target=self.run_job,
+            args=(job,)
+        )
+
+        worker.start()
+        return worker
