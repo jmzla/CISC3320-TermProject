@@ -112,3 +112,78 @@ class JobManager:
 
         worker.start()
         return worker
+    def foreground(self, job_id):
+        job = self.get_job(job_id)
+
+        if job is None:
+            print("fg: no such job")
+            return
+
+        with self.lock:
+            if job.status == "Stopped":
+                os.killpg(job.pid, signal.SIGCONT)
+                job.status = "Running"
+
+        try:
+            job.done.wait()
+        except KeyboardInterrupt:
+            self.kill(job_id)
+            job.done.wait()
+
+        print(job.output, end="")
+    def background(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+
+            if job is None:
+                print("bg: no such job")
+                return
+
+            if job.status != "Stopped":
+                print("bg: job is not stopped")
+                return
+
+            try:
+                os.killpg(job.pid, signal.SIGCONT)
+                job.status = "Running"
+                print(f"[{job_id}] Running")
+            except ProcessLookupError:
+                print("bg: process not found")
+    def kill(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+
+            if job is None:
+                print("kill: no such job")
+                return
+
+            if job.status not in ["Running", "Stopped"]:
+                print("kill: job is not active")
+                return
+
+            try:
+                os.killpg(job.pid, signal.SIGTERM)
+
+                if job.status == "Stopped":
+                    os.killpg(job.pid, signal.SIGCONT)
+
+            except ProcessLookupError:
+                print("kill: process not found")
+    def stop(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+
+            if job is None:
+                print("stop: no such job")
+                return
+
+            if job.status != "Running":
+                print("stop: job is not running")
+                return
+
+            try:
+                os.killpg(job.pid, signal.SIGSTOP)
+                job.status = "Stopped"
+                print(f"[{job_id}] Stopped")
+            except ProcessLookupError:
+                print("stop: process not found")
