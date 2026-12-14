@@ -360,3 +360,87 @@ class ToyFS:
                 )
 
             return bytes(data[:inode["size"]])
+    def rm(self, path):
+        with self.lock:
+            parent, name = self.resolve_parent(path)
+            entry = self.find_entry(parent, name)
+
+            if entry is None:
+                raise FSError("Path not found")
+
+            number = entry[1]
+            offset = entry[2]
+            inode = self.read_inode(number)
+
+            if inode["type"] == 2:
+                if len(self.read_entries(number)) > 0:
+                    raise FSError("Directory not empty")
+
+            self.release_blocks(inode)
+            self.free_inode(number)
+
+            self.disk[offset:offset + 32] = bytes(32)
+
+            parent_inode = self.read_inode(parent)
+            parent_inode["size"] -= 32
+            self.write_inode(parent, parent_inode)
+    def ls(self, path="/"):
+        with self.lock:
+            number = self.resolve(path)
+            result = []
+
+            for name, child, offset in self.read_entries(number):
+                inode = self.read_inode(child)
+
+                if inode["type"] == 2:
+                    result.append((name + "/", 0))
+                else:
+                    result.append((name, inode["size"]))
+
+            return result
+    def stat(self, path):
+        with self.lock:
+            number = self.resolve(path)
+            inode = self.read_inode(number)
+
+            if inode["type"] == 1:
+                kind = "file"
+            else:
+                kind = "directory"
+
+            return {
+                "inode": number,
+                "type": kind,
+                "size": inode["size"],
+                "blocks": self.get_blocks(inode),
+                "indirect": inode["indirect"]
+            }
+    def fsstat(self):
+        with self.lock:
+            used_inodes = 0
+            used_blocks = 0
+            files = 0
+            directories = 0
+
+            for i in range(NUM_INODES):
+                if self.get_bit(INODE_BITMAP, i) == 1:
+                    used_inodes += 1
+                    inode = self.read_inode(i)
+
+                    if inode["type"] == 1:
+                        files += 1
+                    elif inode["type"] == 2:
+                        directories += 1
+
+            for i in range(DATA_START, TOTAL_BLOCKS):
+                if self.get_bit(DATA_BITMAP, i) == 1:
+                    used_blocks += 1
+
+            return {
+                "used_inodes": used_inodes,
+                "total_inodes": NUM_INODES,
+                "used_blocks": used_blocks,
+                "total_blocks": TOTAL_BLOCKS - DATA_START,
+                "files": files,
+                "directories": directories
+            }
