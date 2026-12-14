@@ -119,13 +119,136 @@ class ToyFS:
             INODE_START, DATA_START
         )
 
-        # Reserve metadata blocks
+        
         for i in range(DATA_START):
             self.set_bit(DATA_BITMAP, i, 1)
 
-        # Create root directory
+        
         root_number = self.alloc_inode()
         root = self.new_inode(2)
         block = self.alloc_block()
         root["direct"][0] = block
         self.write_inode(root_number, root)
+    def read_entries(self, number):
+        inode = self.read_inode(number)
+
+        if inode["type"] != 2:
+            raise FSError("Not a directory")
+
+        entries = []
+
+        for block in inode["direct"]:
+            if block == 0:
+                continue
+
+            start = block * BLOCK_SIZE
+
+            for i in range(8):
+                offset = start + i * 32
+
+                name, child = struct.unpack_from(
+                    "<28sI", self.disk, offset
+                )
+
+                name = name.rstrip(b"\x00").decode("utf-8")
+
+                if name != "":
+                    entries.append((name, child, offset))
+
+        return entries
+    def find_entry(self, number, name):
+        for entry in self.read_entries(number):
+            if entry[0] == name:
+                return entry
+
+        return None
+
+    def resolve(self, path):
+        if not path.startswith("/"):
+            raise FSError("Absolute path required")
+
+        number = 0
+
+        for name in path.split("/"):
+            if name == "":
+                continue
+
+            entry = self.find_entry(number, name)
+
+            if entry is None:
+                raise FSError("Path not found")
+
+            number = entry[1]
+
+        return number
+
+    def resolve_parent(self, path):
+        if not path.startswith("/"):
+            raise FSError("Absolute path required")
+
+        path = path.rstrip("/")
+
+        if path == "":
+            raise FSError("Invalid path")
+
+        parent, name = path.rsplit("/", 1)
+
+        if len(name.encode("utf-8")) > 28:
+            raise FSError("Name too long")
+
+        if name in ["", ".", ".."] or "\x00" in name:
+            raise FSError("Invalid name")
+
+        number = self.resolve(parent or "/")
+
+        if self.read_inode(number)["type"] != 2:
+            raise FSError("Not a directory")
+
+        return number, name
+    def add_entry(self, parent, name, child):
+        inode = self.read_inode(parent)
+
+        if self.find_entry(parent, name) is not None:
+            raise FSError("Name already exists")
+
+        for i in range(DIRECT_COUNT):
+            block = inode["direct"][i]
+
+            if block == 0:
+                block = self.alloc_block()
+                inode["direct"][i] = block
+
+            for j in range(8):
+                offset = block * BLOCK_SIZE + j * 32
+
+                if self.disk[offset] == 0:
+                    struct.pack_into(
+                        "<28sI", self.disk, offset,
+                        name.encode("utf-8"), child
+                    )
+
+                    inode["size"] += 32
+                    self.write_inode(parent, inode)
+                    return
+
+        raise FSError("Directory full")
+    def mkdir(self, path):
+        with self.lock:
+            backup = self.disk[:]
+
+            try:
+                parent, name = self.resolve_parent(path)
+
+                if self.find_entry(parent, name) is not None:
+                    raise FSError("Name already exists")
+
+                number = self.alloc_inode()
+                inode = self.new_inode(2)
+                inode["direct"][0] = self.alloc_block()
+
+                self.write_inode(number, inode)
+                self.add_entry(parent, name, number)
+
+            except FSError:
+                self.disk[:] = backup
+                raise
